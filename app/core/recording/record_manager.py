@@ -50,6 +50,9 @@ class RecordingManager:
         self._tiktok_next_request_at = 0.0
         self._tiktok_spacing_lock = asyncio.Lock()
         self.active_recorders = {}
+        self._active_recorders_lock = threading.Lock()
+        self._checking_recorders: set[str] = set()
+        self._checking_recorders_lock = threading.Lock()
 
     @property
     def app(self):
@@ -63,6 +66,38 @@ class RecordingManager:
     @recordings.setter
     def recordings(self, value):
         raise AttributeError("Please use add_recording/update_recording methods to modify data")
+
+    def claim_active_recorder(self, rec_id: str, recorder: LiveStreamRecorder) -> bool:
+        """Atomically register one recorder as the owner of a recording task."""
+        with self._active_recorders_lock:
+            current = self.active_recorders.get(rec_id)
+            if current is not None and current is not recorder:
+                return False
+            self.active_recorders[rec_id] = recorder
+            return True
+
+    def get_active_recorder(self, rec_id: str) -> LiveStreamRecorder | None:
+        with self._active_recorders_lock:
+            return self.active_recorders.get(rec_id)
+
+    def release_active_recorder(self, rec_id: str, recorder: LiveStreamRecorder) -> bool:
+        """Remove an active recorder only when the caller still owns its slot."""
+        with self._active_recorders_lock:
+            if self.active_recorders.get(rec_id) is not recorder:
+                return False
+            del self.active_recorders[rec_id]
+            return True
+
+    def _claim_live_check(self, rec_id: str) -> bool:
+        with self._checking_recorders_lock:
+            if rec_id in self._checking_recorders:
+                return False
+            self._checking_recorders.add(rec_id)
+            return True
+
+    def _release_live_check(self, rec_id: str) -> None:
+        with self._checking_recorders_lock:
+            self._checking_recorders.discard(rec_id)
 
     def load(self):
         language = self.services.language_manager.language
@@ -296,13 +331,25 @@ class RecordingManager:
 
     async def check_if_live(self, recording: Recording):
         """Check if the live stream is available, fetch stream data and update is_live status."""
+        if not self._claim_live_check(recording.rec_id):
+            logger.debug(f"Skip duplicate check_if_live task: {recording.url}")
+            return
+
+        try:
+            await self._check_if_live_once(recording)
+        finally:
+            recording.is_checking = False
+            self._release_live_check(recording.rec_id)
+
+    async def _check_if_live_once(self, recording: Recording):
+        """Run one live check after the per-recording single-flight claim."""
 
         recording.manually_stopped = False
         if recording.is_recording or recording.stopping_in_progress:
             logger.debug(f"Skip check_if_live because recording is busy: {recording.url}")
             return
 
-        if recording.rec_id in self.active_recorders:
+        if self.get_active_recorder(recording.rec_id) is not None:
             logger.debug(f"Skip check_if_live because recorder is active: {recording.url}")
             return
 
@@ -495,10 +542,12 @@ class RecordingManager:
             recording.stopping_in_progress = True
 
             logger.info(f"Trying to stop recorder for {recording.rec_id}, title: {recording.title}")
-            logger.debug(f"Active recorders: {list(self.active_recorders.keys())}")
+            with self._active_recorders_lock:
+                active_recorder_ids = list(self.active_recorders.keys())
+            logger.debug(f"Active recorders: {active_recorder_ids}")
 
-            if recording.rec_id in self.active_recorders:
-                recorder = self.active_recorders[recording.rec_id]
+            recorder = self.get_active_recorder(recording.rec_id)
+            if recorder is not None:
                 logger.debug(f"Found recorder instance - id: {id(recorder)}")
                 recorder.request_stop()
                 logger.info(f"Requested stop for recorder: {recording.rec_id}")

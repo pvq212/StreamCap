@@ -3,6 +3,8 @@
 import unittest
 from unittest.mock import AsyncMock
 
+import httpx
+
 from app.core.platforms.tiktok_provider import (
     AntiBotChallengeError,
     AuthenticationRequiredError,
@@ -53,6 +55,18 @@ class TikTokFallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(client.web_circuit.is_open())
         client.fetch_web_stream_data.assert_awaited_once()
         self.assertEqual(client.fetch_app_stream_data.await_count, 2)
+
+    async def test_web_403_is_classified_as_challenge(self):
+        client = StableTikTokLiveStream()
+        http_client = AsyncMock()
+        http_client.get.return_value = httpx.Response(
+            403,
+            request=httpx.Request("GET", LIVE_URL),
+        )
+        client._get_http_client = AsyncMock(return_value=http_client)
+
+        with self.assertRaises(AntiBotChallengeError):
+            await client.fetch_web_stream_data(LIVE_URL)
 
     async def test_both_providers_failed_is_explicit(self):
         client = StableTikTokLiveStream()

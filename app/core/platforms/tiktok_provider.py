@@ -225,6 +225,8 @@ class StableTikTokLiveStream(streamget.TikTokLiveStream):
                 duration_ms,
                 response_size,
             )
+            if provider == "web" and response.status_code == 403:
+                raise AntiBotChallengeError("TikTok Web provider returned HTTP 403")
             raise ProviderResponseError(
                 f"TikTok {provider} provider returned HTTP {response.status_code}"
             )

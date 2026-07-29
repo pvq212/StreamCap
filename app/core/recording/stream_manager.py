@@ -166,6 +166,14 @@ class LiveStreamRecorder:
             logger.debug(f"Failed to update UI: {e}")
 
     async def _handle_recording_finished(self, record_name: str, stop_msg: str = "", complete_msg: str = "") -> None:
+        current = self.services.recording_manager.get_active_recorder(self.recording.rec_id)
+        if current is not None and current is not self:
+            logger.info(
+                f"Ignoring stale recorder completion for {self.recording.rec_id}; "
+                "a replacement recorder owns the task"
+            )
+            return
+
         self.recording.is_live = False
         if self.recording.monitor_status:
             self.recording.status_info = RecordingStatus.MONITORING
@@ -270,6 +278,15 @@ class LiveStreamRecorder:
         Construct ffmpeg recording parameters and start recording
         """
 
+        manager = self.services.recording_manager
+        existing = manager.get_active_recorder(self.recording.rec_id)
+        if existing is not None and existing is not self:
+            logger.warning(
+                f"Duplicate recorder start skipped for {self.recording.rec_id}; "
+                f"active recorder id={id(existing)}"
+            )
+            return
+
         self.save_format, use_direct_download = self._get_record_format(stream_info)
         filename = self._get_filename(stream_info)
         self.output_dir = self._get_output_dir(stream_info)
@@ -280,20 +297,14 @@ class LiveStreamRecorder:
         record_url = self._get_record_url(stream_info)
         self.set_preview_url(stream_info)
 
-        try:
-            if self.recording.rec_id in self.services.recording_manager.active_recorders:
-                old_recorder = self.services.recording_manager.active_recorders[self.recording.rec_id]
-                logger.warning(
-                    f"Found existing recorder instance for {self.recording.rec_id}, id: {id(old_recorder)}, stopping it"
-                )
-                old_recorder.request_stop()
-
-                await asyncio.sleep(1)
-
-            self.services.recording_manager.active_recorders[self.recording.rec_id] = self
-            logger.info(f"Saved recorder instance for {self.recording.rec_id}, id: {id(self)}")
-        except Exception as e:
-            logger.error(f"Failed to save recorder instance: {e}")
+        if not manager.claim_active_recorder(self.recording.rec_id, self):
+            existing = manager.get_active_recorder(self.recording.rec_id)
+            logger.warning(
+                f"Duplicate recorder claim skipped for {self.recording.rec_id}; "
+                f"active recorder id={id(existing) if existing else 'unknown'}"
+            )
+            return
+        logger.info(f"Claimed recorder slot for {self.recording.rec_id}, id: {id(self)}")
 
         if use_direct_download:
             logger.info(f"Use Direct Downloader to Download FLV Stream: {record_url}")
@@ -342,9 +353,13 @@ class LiveStreamRecorder:
 
     async def remove_active_recorder(self):
         try:
-            if self.recording.rec_id in self.services.recording_manager.active_recorders:
-                del self.services.recording_manager.active_recorders[self.recording.rec_id]
+            if self.services.recording_manager.release_active_recorder(self.recording.rec_id, self):
                 logger.info(f"Removed recorder from active_recorders: {self.recording.rec_id}")
+            elif self.services.recording_manager.get_active_recorder(self.recording.rec_id) is not None:
+                logger.debug(
+                    f"Skipped active recorder removal for {self.recording.rec_id}; "
+                    "the slot is owned by another recorder"
+                )
         except Exception as e:
             logger.error(f"Failed to remove recorder instance: {e}")
 
@@ -530,6 +545,7 @@ class LiveStreamRecorder:
                     pass
             if stderr_task is not None:
                 await asyncio.gather(stderr_task, return_exceptions=True)
+            await self.remove_active_recorder()
             self.recording.record_url = None
 
         return True

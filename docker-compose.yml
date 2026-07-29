@@ -1,6 +1,6 @@
 services:
   streamcap:
-    image: doggyyu/steamcap:tiktok-fallback-v1
+    image: doggyyu/steamcap:last
     tty: true
     ports:
       - ${PORT:-6006}:${PORT:-6006}
@@ -22,7 +22,7 @@ services:
       timeout: 10s
       retries: 3
   video_api:
-    image: doggyyu/steamcap:tiktok-fallback-v1
+    image: doggyyu/steamcap:last
     command: python -m app.api.video_stream_service
     ports:
       - ${VIDEO_API_PORT:-6007}:${VIDEO_API_PORT:-6007}
