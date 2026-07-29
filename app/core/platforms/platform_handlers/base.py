@@ -7,7 +7,17 @@ from typing import Any, Optional, TypeVar
 from streamget import StreamData
 
 T = TypeVar("T", bound="PlatformHandler")
-InstanceKey = tuple[str | None, tuple[tuple[str, str], ...] | None, str, str | None, str | None, str | None, str | None]
+InstanceKey = tuple[
+    str | None,
+    tuple[tuple[str, str], ...] | str | None,
+    str,
+    str | None,
+    str | None,
+    str | None,
+    str | None,
+    str,
+    int,
+]
 
 
 class PlatformHandler(abc.ABC):
@@ -68,11 +78,23 @@ class PlatformHandler(abc.ABC):
         username: str | None = None,
         password: str | None = None,
         account_type: str | None = None,
+        tiktok_fetch_mode: str = "auto",
+        tiktok_web_cooldown_seconds: int = 1800,
     ) -> InstanceKey:
         """
         Generate a unique key for each instance based on the provided parameters.
         """
-        return proxy, cookies, record_quality, platform, username, password, account_type
+        return (
+            proxy,
+            cookies,
+            record_quality,
+            platform,
+            username,
+            password,
+            account_type,
+            tiktok_fetch_mode,
+            tiktok_web_cooldown_seconds,
+        )
 
     @classmethod
     def _get_handler_class(cls, live_url: str) -> type["PlatformHandler"] | None:
@@ -96,6 +118,8 @@ class PlatformHandler(abc.ABC):
         username: str | None = None,
         password: str | None = None,
         account_type: str | None = None,
+        tiktok_fetch_mode: str = "auto",
+        tiktok_web_cooldown_seconds: int = 1800,
     ) -> Optional["PlatformHandler"]:
         """
         Get or create an instance of a platform handler based on the live URL and other parameters.
@@ -104,7 +128,17 @@ class PlatformHandler(abc.ABC):
         if not handler_class:
             return None
 
-        instance_key = cls._get_instance_key(proxy, cookies, record_quality, platform, username, password, account_type)
+        instance_key = cls._get_instance_key(
+            proxy,
+            cookies,
+            record_quality,
+            platform,
+            username,
+            password,
+            account_type,
+            tiktok_fetch_mode,
+            tiktok_web_cooldown_seconds,
+        )
         if instance_key not in cls._instances:
             init_signature = inspect.signature(handler_class.__init__)
             handler_kwargs: dict[str, Any] = {
@@ -115,6 +149,8 @@ class PlatformHandler(abc.ABC):
                 "username": username,
                 "password": password,
                 "account_type": account_type,
+                "tiktok_fetch_mode": tiktok_fetch_mode,
+                "tiktok_web_cooldown_seconds": tiktok_web_cooldown_seconds,
             }
             filtered_kwargs = {k: v for k, v in handler_kwargs.items() if k in init_signature.parameters}
             with cls._lock:

@@ -9,6 +9,7 @@ from ...models.recording.recording_status_model import RecordingStatus
 from ...utils import utils
 from ...utils.logger import logger
 from ..platforms.platform_handlers import get_platform_info
+from ..platforms.tiktok_provider import bounded_int
 from ..runtime.process_manager import BackgroundService
 from .stream_manager import LiveStreamRecorder
 
@@ -31,6 +32,23 @@ class RecordingManager:
         self.initialize_dynamic_state()
         max_concurrent = int(self.settings.user_config.get("platform_max_concurrent_requests", 3))
         self.platform_semaphores = defaultdict(lambda: asyncio.Semaphore(max_concurrent))
+        tiktok_max_concurrency = bounded_int(
+            self.settings.get_config_value("tiktok_max_concurrency", 1),
+            default=1,
+            minimum=1,
+            maximum=3,
+            setting_name="tiktok_max_concurrency",
+        )
+        self.platform_semaphores["tiktok"] = asyncio.Semaphore(tiktok_max_concurrency)
+        self.tiktok_request_spacing_seconds = bounded_int(
+            self.settings.get_config_value("tiktok_request_spacing_seconds", 20),
+            default=20,
+            minimum=0,
+            maximum=300,
+            setting_name="tiktok_request_spacing_seconds",
+        )
+        self._tiktok_next_request_at = 0.0
+        self._tiktok_spacing_lock = asyncio.Lock()
         self.active_recorders = {}
 
     @property
@@ -66,6 +84,27 @@ class RecordingManager:
             recording.loop_time_seconds = self.loop_time_seconds
             recording.update_title(self._.get(recording.quality, recording.quality))
             recording.showed_checking_status = True
+
+    def _get_loop_time_seconds(self, platform_key: str | None) -> int:
+        if platform_key == "tiktok":
+            return bounded_int(
+                self.settings.get_config_value("tiktok_check_interval_seconds", 300),
+                default=300,
+                minimum=60,
+                maximum=86400,
+                setting_name="tiktok_check_interval_seconds",
+            )
+        return self.loop_time_seconds
+
+    async def _stagger_platform_request(self, platform_key: str | None) -> None:
+        if platform_key != "tiktok" or self.tiktok_request_spacing_seconds <= 0:
+            return
+        async with self._tiktok_spacing_lock:
+            loop = asyncio.get_running_loop()
+            delay = max(0.0, self._tiktok_next_request_at - loop.time())
+            if delay:
+                await asyncio.sleep(delay)
+            self._tiktok_next_request_at = loop.time() + self.tiktok_request_spacing_seconds
 
     async def add_recording(self, recording):
         with GlobalRecordingState.lock:
@@ -308,6 +347,7 @@ class RecordingManager:
             recording.platform = platform
             recording.platform_key = platform_key
             self.services.run_coro(self.persist_recordings())
+        recording.loop_time_seconds = self._get_loop_time_seconds(platform_key)
 
         if self.settings.user_config.get("language") != "zh_CN":
             platform = platform_key
@@ -332,8 +372,14 @@ class RecordingManager:
         semaphore = self.platform_semaphores[platform_key]
         recorder = LiveStreamRecorder(self.services, recording, recording_info)
         async with semaphore:
+            await self._stagger_platform_request(platform_key)
             stream_info = await recorder.fetch_stream()
-            logger.info(f"Stream Data: {stream_info}")
+            logger.info(
+                "Stream Data: platform={} anchor={} is_live={}",
+                getattr(stream_info, "platform", None),
+                getattr(stream_info, "anchor_name", None),
+                getattr(stream_info, "is_live", None),
+            )
         if not stream_info or not stream_info.anchor_name:
             logger.error(f"Fetch stream data failed: {recording.url}")
             recording.is_checking = False
@@ -390,7 +436,7 @@ class RecordingManager:
 
             if not recording.only_notify_no_record:
                 recording.status_info = RecordingStatus.PREPARING_RECORDING
-                recording.loop_time_seconds = self.loop_time_seconds
+                recording.loop_time_seconds = self._get_loop_time_seconds(platform_key)
                 self.start_update(recording)
                 self.services.run_coro(recorder.start_recording(stream_info))
             else:
@@ -398,7 +444,7 @@ class RecordingManager:
                     notify_loop_time = user_config.get("notify_loop_time")
                     recording.loop_time_seconds = int(notify_loop_time or 600)
                 else:
-                    recording.loop_time_seconds = self.loop_time_seconds
+                    recording.loop_time_seconds = self._get_loop_time_seconds(platform_key)
 
                 recording.cumulative_duration = timedelta()
                 recording.last_duration = timedelta()

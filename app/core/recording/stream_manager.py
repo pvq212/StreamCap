@@ -16,6 +16,7 @@ from ..media import ffmpeg_builders
 from ..media.direct_downloader import DirectStreamDownloader
 from ..platforms import platform_handlers
 from ..platforms.platform_handlers import StreamData
+from ..platforms.tiktok_provider import bounded_int, normalize_fetch_mode
 from ..runtime.process_manager import BackgroundService
 
 T = TypeVar("T")
@@ -246,6 +247,16 @@ class LiveStreamRecorder:
             username=self.account_config.get(self.platform_key, {}).get("username"),
             password=self.account_config.get(self.platform_key, {}).get("password"),
             account_type=self.account_config.get(self.platform_key, {}).get("account_type"),
+            tiktok_fetch_mode=normalize_fetch_mode(
+                self.settings.get_config_value("tiktok_fetch_mode", "auto")
+            ),
+            tiktok_web_cooldown_seconds=bounded_int(
+                self.settings.get_config_value("tiktok_web_cooldown_seconds", 1800),
+                default=1800,
+                minimum=60,
+                maximum=86400,
+                setting_name="tiktok_web_cooldown_seconds",
+            ),
         )
         if not handler:
             logger.error(f"No handler found for platform: {self.recording.url}")

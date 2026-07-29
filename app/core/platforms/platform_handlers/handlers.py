@@ -2,6 +2,7 @@ import streamget
 from deprecated import deprecated
 
 from ....utils.utils import trace_error_decorator
+from ..tiktok_provider import StableTikTokLiveStream, TikTokFetchMode
 from .base import PlatformHandler, StreamData
 
 
@@ -64,15 +65,23 @@ class TikTokHandler(PlatformHandler):
         cookies: str | None = None,
         record_quality: str | None = None,
         platform: str | None = None,
+        tiktok_fetch_mode: TikTokFetchMode = "auto",
+        tiktok_web_cooldown_seconds: int = 1800,
     ) -> None:
         super().__init__(proxy, cookies, record_quality, platform)
-        self.live_stream: streamget.TikTokLiveStream | None = None
+        self.fetch_mode = tiktok_fetch_mode
+        self.web_cooldown_seconds = tiktok_web_cooldown_seconds
+        self.live_stream: StableTikTokLiveStream | None = None
 
     @trace_error_decorator
     async def get_stream_info(self, live_url: str) -> StreamData:
         if not self.live_stream:
-            self.live_stream = streamget.TikTokLiveStream(proxy_addr=self.proxy, cookies=self.cookies)
-        json_data = await self.live_stream.fetch_web_stream_data(url=live_url)
+            self.live_stream = StableTikTokLiveStream(
+                proxy_addr=self.proxy,
+                cookies=self.cookies,
+                web_cooldown_seconds=self.web_cooldown_seconds,
+            )
+        json_data = await self.live_stream.fetch_stream_data(url=live_url, mode=self.fetch_mode)
         return await self.live_stream.fetch_stream_url(json_data, self.record_quality)
 
 

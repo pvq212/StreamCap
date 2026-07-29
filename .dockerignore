@@ -3,6 +3,10 @@
 
 # Development Configuration
 **/.env*
+**/config/accounts.json
+**/config/cookies.json
+**/config/user_settings.json
+**/config/web_auth.json
 **/docker-compose*.yml
 **/Dockerfile*
 

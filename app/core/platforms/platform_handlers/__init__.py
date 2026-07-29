@@ -65,9 +65,20 @@ def get_platform_handler(
     username: str | None = None,
     password: str | None = None,
     account_type: str | None = None,
+    tiktok_fetch_mode: str = "auto",
+    tiktok_web_cooldown_seconds: int = 1800,
 ) -> PlatformHandler | None:
     handler_instance = PlatformHandler.get_handler_instance(
-        live_url, proxy, cookies, record_quality, platform, username, password, account_type
+        live_url,
+        proxy,
+        cookies,
+        record_quality,
+        platform,
+        username,
+        password,
+        account_type,
+        tiktok_fetch_mode,
+        tiktok_web_cooldown_seconds,
     )
     if handler_instance:
         return handler_instance

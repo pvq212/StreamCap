@@ -66,6 +66,11 @@
     "is_grid_view": true,
     "theme_mode": "light",
     "platform_max_concurrent_requests": "3",
+    "tiktok_fetch_mode": "auto",
+    "tiktok_max_concurrency": "1",
+    "tiktok_web_cooldown_seconds": "1800",
+    "tiktok_check_interval_seconds": "300",
+    "tiktok_request_spacing_seconds": "20",
     "last_route": "/home",
     "check_live_on_browser_refresh": false
 }
