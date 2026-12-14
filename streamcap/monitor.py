@@ -62,22 +62,48 @@ class View:
 
 
 class Pace:
-    """Spaces calls at least ``gap`` seconds apart, whoever makes them."""
+    """Spaces calls at least ``gap`` seconds apart, whoever makes them.
 
-    def __init__(self, gap: float) -> None:
+    When the source refuses a call, nobody calls for a while: a minute at
+    first, twice as long each time the first call after the pause is refused
+    again. Callers queue up meanwhile and go one by one afterwards, so the
+    first of them finds out whether the pause was long enough.
+    """
+
+    def __init__(self, gap: float, pause: float = 60.0, longest: float = MAX_BACKOFF) -> None:
         self._gap = gap
+        self._pause = pause
+        self._longest = longest
         self._next = 0.0
+        self._refusals = 0  # in a row
+        self._paused_at = 0.0
+        self._paused_until = 0.0
 
-    async def wait(self) -> None:
-        now = time.monotonic()
-        slot = max(now, self._next)
-        self._next = slot + self._gap
-        if slot > now:
-            await asyncio.sleep(slot - now)
+    async def wait(self) -> float:
+        """Returns when it is the caller's turn. The result goes to ``refused`` / ``answered``."""
+        while True:
+            now = time.monotonic()
+            if now < self._paused_until:
+                await asyncio.sleep(self._paused_until - now)
+                continue
+            slot = max(now, self._next)
+            self._next = slot + self._gap
+            if slot > now:
+                await asyncio.sleep(slot - now)
+                if time.monotonic() < self._paused_until:
+                    continue  # someone ahead of us was refused meanwhile
+            return time.monotonic()
 
-    def hold(self, seconds: float) -> None:
-        """Nobody goes for a while: the source told us to back off."""
-        self._next = max(self._next, time.monotonic() + seconds)
+    def refused(self, asked_at: float) -> None:
+        if asked_at < self._paused_at:
+            return  # asked before the current pause began: the same refusal, not a new one
+        self._refusals += 1
+        self._paused_at = time.monotonic()
+        self._paused_until = self._paused_at + min(self._pause * 2 ** (self._refusals - 1), self._longest)
+
+    def answered(self, asked_at: float) -> None:
+        if asked_at >= self._paused_at:
+            self._refusals = 0
 
 
 class Monitor:
@@ -101,7 +127,6 @@ class Monitor:
         self._views: dict[str, View] = {}
         self._changes = asyncio.Lock()  # one add / pause / remove at a time
         self._pace = Pace(LOOKUP_GAP)
-        self._blocks = 0
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -137,18 +162,19 @@ class Monitor:
         Raises ``Rejected`` for input we cannot use and ``SourceError`` when
         the source says the account does not exist or cannot be reached.
         """
+        text = text.strip()
+        source = handle = None
+        for source in self._sources.values():
+            if handle := await source.expand(text):
+                break
+        if source is None or not handle:
+            raise Rejected("unrecognised")
+        if self._find(source.key, handle):
+            raise Rejected("duplicate")
+        # Asked before taking the lock: a slow source must not hold up pausing or removing.
+        status = await source.status(handle, self._accounts.credential(source.key))
+        handle = status.profile.handle or handle
         async with self._changes:
-            text = text.strip()
-            source = handle = None
-            for source in self._sources.values():
-                if handle := await source.expand(text):
-                    break
-            if source is None or not handle:
-                raise Rejected("unrecognised")
-            if self._find(source.key, handle):
-                raise Rejected("duplicate")
-            status = await source.status(handle, self._accounts.credential(source.key))
-            handle = status.profile.handle or handle
             if self._find(source.key, handle):
                 raise Rejected("duplicate")
             channel = Channel(
@@ -219,6 +245,8 @@ class Monitor:
             except NotFound:
                 self._show(channel, "missing", "not_found")
                 delay = max(delay, GONE_INTERVAL)
+            except Blocked as exc:
+                self._show(channel, "error", exc.code)  # the shared pause decides when to ask again
             except SourceError as exc:
                 failures += 1
                 self._show(channel, "error", exc.code)
@@ -232,18 +260,16 @@ class Monitor:
             await self._nap(channel, delay * random.uniform(0.9, 1.1))
 
     async def _lookup(self, source: LiveSource, channel: Channel) -> LiveStatus:
-        await self._pace.wait()
+        asked_at = await self._pace.wait()
         try:
             status = await source.status(channel.handle, self._accounts.credential(source.key))
         except Blocked:
-            # Being refused is about us, not about this channel: everyone slows down.
-            self._blocks += 1
-            self._pace.hold(min(60.0 * 2**self._blocks, MAX_BACKOFF))
+            self._pace.refused(asked_at)  # about us, not about this channel: everyone slows down
             raise
         except NotFound:
-            self._blocks = 0
+            self._pace.answered(asked_at)
             raise
-        self._blocks = 0
+        self._pace.answered(asked_at)
         return status
 
     def _judge(self, channel: Channel, status: LiveStatus) -> bool:
@@ -256,7 +282,7 @@ class Monitor:
         if (profile.user_id and not channel.user_id) or (profile.nickname and profile.nickname != channel.nickname):
             channel.user_id = channel.user_id or profile.user_id
             channel.nickname = profile.nickname or channel.nickname
-            self._store.save()
+            self._remember()
         view.avatar = profile.avatar or view.avatar
         view.live, view.title = status.live, status.title
         if not status.live:
@@ -273,7 +299,7 @@ class Monitor:
         view = self._views[channel.id]
         name = channel.nickname or channel.handle
         channel.last_live_at = int(time.time())
-        self._store.save()
+        self._remember()
         self._show(channel, "recording")
         log.info("%s: live, recording", channel.handle)
         if self._store.settings.notify_start:
@@ -311,6 +337,13 @@ class Monitor:
             await asyncio.wait_for(wake.wait(), seconds)
 
     # -- helpers -----------------------------------------------------------
+
+    def _remember(self) -> None:
+        """Save what was just learnt about a channel. Never worth missing a broadcast for."""
+        try:
+            self._store.save()
+        except OSError as exc:
+            log.warning("could not save the channel list (%s), carrying on", exc)
 
     def _find(self, source: str, handle: str) -> Channel | None:
         return next((c for c in self._store.channels.values() if c.source == source and c.handle == handle), None)

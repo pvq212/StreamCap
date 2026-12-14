@@ -3,6 +3,7 @@
 import asyncio
 import dataclasses
 import json
+import time
 import unittest
 from unittest import mock
 
@@ -24,9 +25,10 @@ JSON = {"Content-Type": "application/json"}
 
 class WebCase(Workspace):
     password = ""
+    hosts = frozenset({"streamcap.example.org"})
 
     async def asyncSetUp(self) -> None:
-        self.config = dataclasses.replace(self.config, password=self.password)
+        self.config = dataclasses.replace(self.config, password=self.password, hosts=self.hosts)
         self.store = Store(self.config.config_dir)
         self.source = FakeSource()
         sources = {"fake": self.source}
@@ -173,7 +175,9 @@ class ApiTest(WebCase):
         self.recording_file("streamer_2026-12-15_19-00-00.mp4.part")
         status, listing = await self.call("GET", "/api/recordings")
         self.assertEqual({item["path"]: item["busy"] for item in listing["items"]}, {done: False, busy: True})
-        self.assertEqual(next(item["size"] for item in listing["items"] if item["path"] == done), 10)
+        item = next(item for item in listing["items"] if item["path"] == done)
+        # The start comes from the name, read in the server's time zone, not the browser's.
+        self.assertEqual((item["size"], item["started"]), (10, int(time.mktime((2026, 12, 15, 20, 0, 0, 0, 0, -1)))))
 
         async with self.client.get(f"/media/{done}", headers={"Range": "bytes=2-5"}) as response:
             self.assertEqual((response.status, await response.read()), (206, b"2345"))
@@ -235,6 +239,23 @@ class ApiTest(WebCase):
         status, _ = await self.call("POST", "/api/channels", {"input": "streamer"}, headers={"Origin": origin})
         self.assertEqual(status, 201)
 
+    async def test_without_a_password_only_local_names_are_served(self):
+        # A web site that points its own name at this address must not get in (DNS rebinding).
+        served = ("192.168.1.10:6006", "[fd00::1]:6006", "localhost:6006", "nas", "nas.local:6006",
+                  "nas.tail1234.ts.net", "STREAMCAP.example.org:6006")  # fmt: skip
+        for host in served:
+            with self.subTest(host):
+                self.assertEqual((await self.call("GET", "/api/state", headers={"Host": host}))[0], 200)
+        for host in ("evil.example", "evil.example:6006", "streamcap.example.org.evil.example", "[nope"):
+            with self.subTest(host):
+                status, error = await self.call("GET", "/api/state", headers={"Host": host})
+                self.assertEqual((status, error["error"]), (403, "host_not_allowed"))
+                status, error = await self.call(
+                    "PUT", "/api/settings", {"check_interval": 30}, headers={"Host": host, "Origin": f"http://{host}"}
+                )
+                self.assertEqual((status, error["error"]), (403, "host_not_allowed"))
+        self.assertEqual(self.store.settings.check_interval, 60)
+
     async def test_unknown_api_paths_answer_in_json(self):
         status, error = await self.call("GET", "/api/nope")
         self.assertEqual((status, error["error"]), (404, "http_error"))
@@ -285,9 +306,14 @@ class PasswordTest(WebCase):
                 status, error = await self.call(method, path, {} if method != "GET" else None)
                 self.assertEqual((status, error["error"]), (401, "login_required"))
 
-        status, error = await self.call("POST", "/api/login", {"password": "wrong"})
-        self.assertEqual((status, error["error"]), (401, "wrong_password"))
+        with mock.patch("streamcap.web.server.LOGIN_COOLDOWN", 0.3):
+            status, error = await self.call("POST", "/api/login", {"password": "wrong"})
+            self.assertEqual((status, error["error"]), (401, "wrong_password"))
         self.assertEqual((await self.call("GET", "/api/state"))[0], 401)
+        # Guessing is not sped up by guessing in parallel: nothing is looked at for a moment.
+        status, error = await self.call("POST", "/api/login", {"password": "correct horse"})
+        self.assertEqual((status, error["error"]), (429, "too_many_attempts"))
+        await asyncio.sleep(0.35)
 
         status, _ = await self.call("POST", "/api/login", {"password": "correct horse"})
         self.assertEqual(status, 200)
@@ -298,6 +324,12 @@ class PasswordTest(WebCase):
         self.assertEqual((await self.call("GET", "/api/state"))[0], 200)
         async with self.client.get(f"/media/{inside}") as response:
             self.assertEqual(response.status, 200)
+
+    async def test_a_password_is_what_guards_a_public_name(self):
+        status, error = await self.call("GET", "/api/state", headers={"Host": "recorder.example.com"})
+        self.assertEqual((status, error["error"]), (401, "login_required"))
+        status, error = await self.call("GET", "/api/state", headers={"Cookie": "streamcap_session=不是 ASCII"})
+        self.assertEqual((status, error["error"]), (401, "login_required"))
 
 
 if __name__ == "__main__":

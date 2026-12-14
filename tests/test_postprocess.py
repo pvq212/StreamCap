@@ -86,13 +86,16 @@ class PostprocessTest(Workspace):
     async def test_startup_recovers_what_the_last_run_left(self):
         self.capture("streamer_2026-12-15_20-00-00")
         self.capture("streamer_2026-12-15_20-30-00")
-        (self.folder / "streamer_2026-12-15_19-00-00.mp4.part").write_bytes(b"half a conversion")
+        (self.folder / "streamer_2026-12-15_20-00-00.mp4.part").write_bytes(b"half a conversion")
+        (self.folder / "streamer_2026-12-15_20-30-00_2.mp4.part").write_bytes(b"half a conversion")
+        (self.folder / "someone-elses-download.mp4.part").write_bytes(b"another program's, not ours")
         (self.folder / "legacy_2026-01-01_00-00-00_000.ts").write_bytes(b"from the old version, not ours")
         await self.run_all()
         self.assertEqual(
             self.names(),
             [
                 "legacy_2026-01-01_00-00-00_000.ts",
+                "someone-elses-download.mp4.part",
                 "streamer_2026-12-15_20-00-00.mp4",
                 "streamer_2026-12-15_20-30-00.mp4",
             ],

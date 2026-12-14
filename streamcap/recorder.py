@@ -25,14 +25,14 @@ import threading
 import time
 from asyncio.subprocess import DEVNULL, PIPE
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from pathlib import Path
 
 from .config import Config
 from .errors import NotFound, SourceError
 from .models import Channel, LiveStatus, Settings
-from .selection import rank
+from .selection import Pick, rank
 from .sources.base import LiveSource
 
 log = logging.getLogger(__name__)
@@ -47,6 +47,7 @@ class Timing:
     stall: float = 30.0  # no new bytes for this long: the connection is dead
     stop_grace: float = 8.0  # how long ffmpeg gets to exit after SIGINT
     healthy: float = 30.0  # a capture that lasted this long resets the backoff
+    settle: float = 60.0  # how long to insist on the rendition that was working before taking another
     give_up: float = 600.0  # nothing captured for this long: end the session
     retry: tuple[float, ...] = (1, 2, 5, 10, 20, 30)
     spacing: float = 1.0  # segment names carry whole seconds; keep captures apart
@@ -61,7 +62,7 @@ class Session:
     title: str = ""
     quality: str = ""
     codec: str = ""
-    width: int = 0
+    width: int = 0  # as advertised by the source, until measured from what is being written
     height: int = 0
     size: int = 0  # bytes written so far
     files: int = 0
@@ -114,6 +115,9 @@ class Recorder:
         directory = self._config.download_dir / source.name / channel.handle
         directory.mkdir(parents=True, exist_ok=True)
         misses = 0  # consecutive captures that did not last
+        turn = 0  # which of the candidate URLs is next; a capture that fails moves on
+        proven = None  # the rendition this session last got data from
+        insisting = False
         last_data = time.monotonic()
 
         while True:
@@ -121,10 +125,20 @@ class Recorder:
             picks = rank(status.variants, codec=settings.codec, max_resolution=settings.max_resolution)
             if not picks:
                 return "ended"
-            pick = picks[misses % len(picks)]  # a capture that keeps failing moves on to the next URL
+            # When the best rendition was working and then stops, so does every other one as a
+            # rule: the streamer's connection hiccuped. Stay with it for a while, or the rest of
+            # the broadcast ends up in whatever lower quality happened to answer first.
+            best = _rendition(picks[0])
+            insist = proven == best and time.monotonic() - last_data < timing.settle
+            if insist != insisting:
+                insisting, turn = insist, 0
+            if insisting:
+                picks = [pick for pick in picks if _rendition(pick) == best]
+            pick = picks[turn % len(picks)]
             session.room_id, session.title = status.room_id, status.title
-            session.quality, session.codec = pick.variant.quality, pick.variant.codec
-            session.width, session.height = pick.variant.width, pick.variant.height
+            if (session.quality, session.codec) != _rendition(pick) or not session.height:
+                session.width, session.height = pick.variant.width, pick.variant.height  # until measured
+            session.quality, session.codec = _rendition(pick)
             publish(session)
 
             capture = await self._capture(pick.url, source, directory, channel.handle, session, publish)
@@ -134,8 +148,9 @@ class Recorder:
             if capture.reason == "disk_full":
                 return "disk_full"
             if capture.wrote:
-                last_data = stopped
-            misses = 0 if capture.wrote and capture.seconds >= timing.healthy else misses + 1
+                last_data, proven = stopped, _rendition(pick)
+            healthy = capture.wrote and capture.seconds >= timing.healthy
+            misses, turn = (0, 0) if healthy else (misses + 1, turn + 1)
             if misses:
                 await asyncio.sleep(timing.retry[min(misses, len(timing.retry)) - 1])
 
@@ -172,6 +187,7 @@ class Recorder:
         )
         tail: deque[str] = deque(maxlen=12)
         drain = asyncio.create_task(_drain(process.stderr, tail))
+        measure = asyncio.create_task(self._measure(segments, session, publish))
         started = last_growth = time.monotonic()
         written = 0
         reason = "exited"
@@ -200,10 +216,18 @@ class Recorder:
                     reason = "disk_full"
                     break
         finally:
-            await asyncio.shield(self._stop(process))
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(drain, 2)
-            await sweep(final=True)
+
+            async def close() -> None:
+                measure.cancel()
+                await self._stop(process)
+                await asyncio.gather(measure, return_exceptions=True)
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(drain, 2)
+                await sweep(final=True)
+
+            # Pausing, removing or shutting down may cancel us at any moment, also right here.
+            # The last segment still has to be handed over, so this part always runs to its end.
+            await _complete(close())
 
         seconds = time.monotonic() - started
         if reason != "exited" or process.returncode or not written:
@@ -212,6 +236,20 @@ class Recorder:
                 handle, reason, seconds, process.returncode, written, f": {' | '.join(tail)}" if tail else "",
             )  # fmt: skip
         return _Capture(reason, seconds, written > 0)
+
+    async def _measure(self, segments: _Segments, session: Session, publish: Callable[[Session], None]) -> None:
+        """Show the picture size really being written: sources advertise a nominal one."""
+        probes = 0
+        while probes < 6:
+            await asyncio.sleep(self._timing.tick)
+            if segments.newest is None:
+                continue  # ffmpeg has not written anything yet
+            probes += 1
+            size = await _picture_size(self._config.ffprobe, segments.newest)
+            if size:
+                session.width, session.height = size
+                publish(session)
+                return
 
     def _command(self, url: str, source: LiveSource, pattern: str) -> list[str]:
         settings = self._settings()
@@ -238,13 +276,17 @@ class Recorder:
         return command
 
     async def _stop(self, process: asyncio.subprocess.Process) -> None:
-        if process.returncode is not None:
-            return
-        with contextlib.suppress(ProcessLookupError):
-            process.send_signal(signal.SIGINT)  # ffmpeg closes its output cleanly on SIGINT
-        try:
-            await asyncio.wait_for(process.wait(), self._timing.stop_grace)
-        except asyncio.TimeoutError:
+        # ffmpeg closes its output cleanly on SIGINT. While it is blocked reading a dead
+        # connection it only notices the second one, hence the nudge after a second.
+        grace = self._timing.stop_grace
+        for patience in (min(1.0, grace), grace):
+            if process.returncode is not None:
+                return
+            with contextlib.suppress(ProcessLookupError):
+                process.send_signal(signal.SIGINT)
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(process.wait(), patience)
+        if process.returncode is None:
             with contextlib.suppress(ProcessLookupError):
                 process.kill()
             await process.wait()
@@ -260,6 +302,7 @@ class _Segments:
         self._settled = self._names()  # left by earlier runs, or already handed over
         self._closed = 0
         self._closed_bytes = 0
+        self.newest: Path | None = None  # the segment ffmpeg is writing
         # ffmpeg expands this with strftime, in the container's time zone.
         self.pattern = f"{str(directory).replace('%', '%%')}/{prefix}%Y-%m-%d_%H-%M-%S{PARTIAL}"
 
@@ -283,7 +326,8 @@ class _Segments:
             self._closed_bytes += sum(_size(path) for path in closed)
             if current is None:
                 return self._closed_bytes, self._closed, closed
-            return self._closed_bytes + _size(self._directory / current), self._closed + 1, closed
+            self.newest = self._directory / current
+            return self._closed_bytes + _size(self.newest), self._closed + 1, closed
 
 
 def _size(path: Path) -> int:
@@ -291,6 +335,51 @@ def _size(path: Path) -> int:
         return path.stat().st_size
     except OSError:
         return 0
+
+
+def _rendition(pick: Pick) -> tuple[str, str]:
+    return pick.variant.quality, pick.variant.codec
+
+
+async def _complete(work: Coroutine[None, None, None]) -> None:
+    """Run ``work`` to its end even if the caller is cancelled meanwhile, then let that through."""
+    task = asyncio.ensure_future(work)
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError
+    task.result()
+
+
+async def _picture_size(ffprobe: str, path: Path | None) -> tuple[int, int] | None:
+    """Width and height of the video in ``path``, or None while that cannot be told yet."""
+    if path is None:
+        return None
+    command = [
+        ffprobe, "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", str(path),
+    ]  # fmt: skip
+    try:
+        process = await asyncio.create_subprocess_exec(*command, stdin=DEVNULL, stdout=PIPE, stderr=DEVNULL)
+    except OSError:
+        return None
+    try:
+        output, _ = await asyncio.wait_for(process.communicate(), 15)
+    except asyncio.TimeoutError:
+        return None
+    finally:
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+    match = re.search(rb"(\d+)x(\d+)", output)
+    if match and int(match[1]) and int(match[2]):
+        return int(match[1]), int(match[2])
+    return None
 
 
 async def _drain(stream: asyncio.StreamReader | None, tail: deque[str]) -> None:

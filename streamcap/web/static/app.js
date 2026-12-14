@@ -58,6 +58,8 @@ const MESSAGES = {
   invalid_proxy: "Proxy 的格式不對，要像 http://主機:埠 這樣。",
   invalid_ntfy_url: "ntfy 網址的格式不對，要像 https://ntfy.sh/你的主題 這樣。",
   wrong_password: "密碼不對。",
+  too_many_attempts: "試得太快了，請等一下再試。",
+  host_not_allowed: "這個網址不能用來開 StreamCap，請改用 IP 位址，或在容器設定 STREAMCAP_PASSWORD／STREAMCAP_HOSTS。",
   missing_sessionid: "貼上的內容裡找不到 sessionid，請確認是從已登入的 tiktok.com 匯出的 cookie。",
   unreadable_cookie: "讀不懂貼上的內容。",
   session_expired: "這組 cookie 已經過期，請重新登入 TikTok 後再匯出一次。",
@@ -314,7 +316,6 @@ $("#add").addEventListener("submit", async (event) => {
 
 // -- recordings ---------------------------------------------------------------
 
-const STAMP = /_(\d{4})-(\d\d)-(\d\d)_(\d\d)-(\d\d)-(\d\d)(?:_\d+)?\.[\w.]+$/;
 const openFolders = new Set();
 let firstListing = true;
 let refreshTimer;
@@ -332,8 +333,7 @@ async function loadRecordings() {
 
 function fileRow(item) {
   const name = item.path.slice(item.path.lastIndexOf("/") + 1);
-  const stamp = STAMP.exec(name);
-  const started = stamp ? new Date(stamp[1], stamp[2] - 1, stamp[3], stamp[4], stamp[5], stamp[6]).getTime() / 1000 : null;
+  const started = item.started; // read from the file name by the server, in its own time zone
   const length = started && item.modified > started && item.modified - started < 86400 ? item.modified - started : null;
   const operations = item.busy
     ? [el("small", { text: "錄影或轉檔中" })]

@@ -5,7 +5,8 @@
 
 ``segments`` files are written, ``chunks`` chunks each, ``interval`` seconds
 apart. Then the process exits with ``code`` (``end=exit``) or sits there without
-writing anything more (``end=hang``). ``sigint=ignore`` makes it deaf to SIGINT.
+writing anything more (``end=hang``). ``sigint=ignore`` makes it deaf to SIGINT,
+``sigint=second`` makes it react to the second one only.
 Each file starts with ``tag`` so that a test can tell which URL produced it.
 """
 
@@ -26,6 +27,8 @@ def main() -> int:
 
     if options.get("sigint") == "ignore":
         signal.signal(signal.SIGINT, signal.SIG_IGN)
+    elif options.get("sigint") == "second":
+        signal.signal(signal.SIGINT, lambda *_: signal.signal(signal.SIGINT, lambda *_: sys.exit(255)))
     else:
         signal.signal(signal.SIGINT, lambda *_: sys.exit(255))
 

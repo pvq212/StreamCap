@@ -2,6 +2,7 @@
 
 import asyncio
 import dataclasses
+import signal
 import time
 import unittest
 from pathlib import Path
@@ -100,6 +101,26 @@ class RecorderTest(Workspace):
         self.assertEqual(reason, "ended")
         self.assertEqual(self.tags(), ["g"])
 
+    async def test_a_short_outage_does_not_cost_the_picture_quality(self):
+        # The best rendition works, then everything is down for a moment, then everything is back.
+        self.source.script = [
+            live(stream("down", **DEAD), stream("low", **GOOD)),
+            live(stream("best", **GOOD), stream("low", **GOOD)),
+        ]
+        reason = await self.record(live(stream("a", **GOOD), stream("low", **GOOD)))
+        self.assertEqual(reason, "ended")
+        self.assertEqual(self.tags(), ["a", "b"])
+
+    async def test_an_outage_that_lasts_settles_for_another_rendition(self):
+        self.timing = Timing(**{**vars(FAST), "settle": 0})
+        self.source.script = [
+            live(stream("down", **DEAD), stream("low", **GOOD)),
+            live(stream("down", **DEAD), stream("low", **GOOD)),
+        ]
+        reason = await self.record(live(stream("a", **GOOD), stream("low", **GOOD)))
+        self.assertEqual(reason, "ended")
+        self.assertEqual(self.tags(), ["a", "l"])
+
     async def test_keeps_recording_while_the_source_is_unreachable(self):
         self.source.script = [Unavailable("network error"), Unavailable("network error")]
         reason = await self.record(live(stream("a", **GOOD)))
@@ -138,18 +159,19 @@ class RecorderTest(Workspace):
         self.assertLess(time.monotonic() - started, 5)
 
     async def test_cancelling_stops_ffmpeg_and_hands_the_file_over(self):
-        for deaf in (False, True):
-            with self.subTest(ignores_sigint=deaf):
+        # ffmpeg exits on SIGINT; blocked on a dead connection it takes a second one; else it is killed.
+        for manners, code in (("", 255), ("second", 255), ("ignore", -signal.SIGKILL)):
+            with self.subTest(sigint=manners or "obeyed"):
                 self.finished.clear()
                 self.sessions.clear()
                 processes = []
                 spawn = asyncio.create_subprocess_exec
 
                 async def spy(*args, **kwargs):
-                    processes.append(await spawn(*args, **kwargs))
-                    return processes[-1]
+                    processes.append((args[0], await spawn(*args, **kwargs)))
+                    return processes[-1][1]
 
-                url = stream("a", segments=1, chunks=2, end="hang", **({"sigint": "ignore"} if deaf else {}))
+                url = stream("a", segments=1, chunks=2, end="hang", **({"sigint": manners} if manners else {}))
                 with mock.patch("asyncio.create_subprocess_exec", spy):
                     task = asyncio.create_task(self.record(live(url)))
                     while not any(session.size for session in self.sessions):
@@ -157,9 +179,24 @@ class RecorderTest(Workspace):
                     task.cancel()
                     with self.assertRaises(asyncio.CancelledError):
                         await task
-                self.assertEqual(len(processes), 1)
-                self.assertIsNotNone(processes[0].returncode)  # no ffmpeg left running
+                for _, process in processes:
+                    self.assertIsNotNone(process.returncode)  # neither ffmpeg nor ffprobe left running
+                ffmpeg = [process for program, process in processes if Path(program).name == "ffmpeg"]
+                self.assertEqual([process.returncode for process in ffmpeg], [code])
                 self.assertEqual(self.tags(), ["a"])
+
+    async def test_cancelling_while_a_capture_is_being_closed_still_hands_the_file_over(self):
+        url = stream("a", segments=1, chunks=2, end="hang", sigint="ignore")
+        task = asyncio.create_task(self.record(live(url)))
+        while not any(session.size for session in self.sessions):
+            await asyncio.sleep(0.02)
+        # 0.4 s without data and the watchdog starts stopping ffmpeg, which takes this one a second.
+        await asyncio.sleep(0.8)
+        self.assertEqual(self.finished, [])
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(self.tags(), ["a"])
 
     async def test_earlier_files_are_never_handed_over_twice(self):
         self.folder.mkdir(parents=True)

@@ -17,25 +17,32 @@ from .helpers import FakeSource, Workspace, live, make_video, needs_ffmpeg, prob
 
 @needs_ffmpeg
 class LiveStreamTest(Workspace):
-    async def test_a_dropped_connection_costs_seconds_not_the_broadcast(self):
+    async def serve(self, first_viewer: str) -> str:
+        """A "live" FLV that plays fine for everyone but the first viewer.
+
+        The first one gets half of it, then is cut off without a goodbye
+        (``"dropped"``, a CDN node going away) or is left waiting on a silent
+        connection (``"silent"``).
+        """
         clip = self.root / "clip.flv"
         make_video(clip, seconds=6, fmt="flv")
         data = clip.read_bytes()
-        connections = 0
+        self.connections = 0
 
         async def stream(request: web.Request) -> web.StreamResponse:
-            """Serve the clip about as fast as it plays; the first viewer is cut off halfway."""
-            nonlocal connections
-            connections += 1
-            end = len(data) // 2 if connections == 1 else len(data)
+            self.connections += 1
+            first = self.connections == 1
+            end = len(data) // 2 if first else len(data)
             response = web.StreamResponse(headers={"Content-Type": "video/x-flv"})
             await response.prepare(request)
             step = len(data) // 60
-            for offset in range(0, end, step):
+            for offset in range(0, end, step):  # about as fast as it plays
                 await response.write(data[offset : min(offset + step, end)])
                 await asyncio.sleep(0.05)
-            if connections == 1:
-                request.transport.abort()  # no goodbye, like a CDN node going away
+            if first and first_viewer == "dropped":
+                request.transport.abort()
+            elif first:
+                await asyncio.sleep(3600)
             return response
 
         app = web.Application()
@@ -43,8 +50,30 @@ class LiveStreamTest(Workspace):
         server = TestServer(app)
         await server.start_server()
         self.addAsyncCleanup(server.close)
-        url = str(server.make_url("/live.flv"))
+        return str(server.make_url("/live.flv"))
 
+    async def test_a_silent_connection_is_noticed_and_replaced(self):
+        url = await self.serve(first_viewer="silent")
+        finished = []
+        source = FakeSource()
+        source.script = [live(url)]
+        timing = Timing(tick=0.2, stall=2, stop_grace=8, healthy=1, give_up=30, retry=(0.2,))
+        recorder = Recorder(self.config, Settings, finished.append, timing)
+
+        started = time.monotonic()
+        reason = await asyncio.wait_for(
+            recorder.record(
+                source, Channel(source="fake", handle="streamer"), live(url), lambda: "", lambda session: None
+            ),
+            60,
+        )
+        self.assertEqual((reason, self.connections, len(finished)), ("ended", 2, 2))
+        # Half the clip, 2 s of silence, the stop, then the whole clip. An ffmpeg blocked on a dead
+        # connection ignores one SIGINT; without the second it would sit out the 8 s grace as well.
+        self.assertLess(time.monotonic() - started, 12)
+
+    async def test_a_dropped_connection_costs_seconds_not_the_broadcast(self):
+        url = await self.serve(first_viewer="dropped")
         settings = Settings()
         finished = []
         source = FakeSource()
@@ -53,13 +82,20 @@ class LiveStreamTest(Workspace):
         recorder = Recorder(self.config, lambda: settings, finished.append, timing)
 
         started = time.time()
+        sizes = []
         reason = await asyncio.wait_for(
             recorder.record(
-                source, Channel(source="fake", handle="streamer"), live(url), lambda: "", lambda session: None
+                source,
+                Channel(source="fake", handle="streamer"),
+                live(url),
+                lambda: "",
+                lambda session: sizes.append((session.width, session.height)),
             ),
             60,
         )
-        self.assertEqual((reason, connections, len(finished)), ("ended", 2, 2))
+        self.assertEqual((reason, self.connections, len(finished)), ("ended", 2, 2))
+        # The source advertised 405x720; what is shown is what the stream really carries.
+        self.assertEqual((sizes[0], sizes[-1]), ((405, 720), (160, 120)))
 
         # Files are named after the local time each capture started.
         for path in finished:

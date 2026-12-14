@@ -9,6 +9,7 @@ as ``x.ts`` rather than retried forever.
 from __future__ import annotations
 
 import asyncio
+import glob
 import logging
 import os
 import shutil
@@ -60,10 +61,14 @@ class Postprocessor:
         await self._queue.join()
 
     def _recover(self) -> list[Path]:
-        root = self._config.download_dir
-        for stale in root.rglob("*.mp4.part"):
-            stale.unlink(missing_ok=True)
-        return sorted(root.rglob(f"*{PARTIAL}"))
+        orphans = sorted(self._config.download_dir.rglob(f"*{PARTIAL}"))
+        for orphan in orphans:
+            # A remux that was cut short left its half-written output next to its source.
+            # Only those are ours to remove: the folder may hold other programs' files too.
+            stem = glob.escape(orphan.name.removesuffix(PARTIAL))
+            for stale in orphan.parent.glob(f"{stem}*.mp4.part"):
+                stale.unlink(missing_ok=True)
+        return orphans
 
     async def _run(self) -> None:
         while True:

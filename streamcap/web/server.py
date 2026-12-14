@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import ipaddress
 import json
 import logging
 import shutil
+import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,6 +38,9 @@ log = logging.getLogger(__name__)
 STATIC = Path(__file__).parent / "static"
 SESSION_COOKIE = "streamcap_session"
 HEARTBEAT = 20.0
+LOGIN_COOLDOWN = 1.0  # seconds after a wrong password during which none is looked at
+# Names an outside web site cannot have: they only resolve the way this network says.
+LOCAL_SUFFIXES = (".local", ".lan", ".home", ".home.arpa", ".internal", ".localdomain", ".ts.net")
 SECRET_SETTINGS = ("telegram_token",)  # write-only: never sent back to the browser
 SOURCE_ERROR_STATUS = {"not_found": 404, "auth_invalid": 400, "blocked": 503, "unavailable": 502}
 CONTENT_SECURITY_POLICY = (
@@ -57,6 +62,7 @@ class Services:
     notifier: Notifier
     library: Library
     postprocessor: Postprocessor
+    login_retry_at: float = 0.0
 
 
 SERVICES = web.AppKey("services", Services)
@@ -69,7 +75,7 @@ class ApiError(Exception):
 
 
 def create_app(services: Services) -> web.Application:
-    app = web.Application(middlewares=[_errors, _guard(services.config.password)], client_max_size=2**20)
+    app = web.Application(middlewares=[_errors, _guard(services.config)], client_max_size=2**20)
     app[SERVICES] = services
     app.on_response_prepare.append(_harden)
     app.add_routes(
@@ -116,11 +122,17 @@ async def _errors(request: web.Request, handler: Handler) -> web.StreamResponse:
         return web.json_response({"error": "internal", "detail": ""}, status=500)
 
 
-def _guard(password: str) -> Callable[[web.Request, Handler], Awaitable[web.StreamResponse]]:
-    token = _session_token(password)
+def _guard(config: Config) -> Callable[[web.Request, Handler], Awaitable[web.StreamResponse]]:
+    token = _session_token(config.password).encode()
 
     @web.middleware
     async def guard(request: web.Request, handler: Handler) -> web.StreamResponse:
+        if not token and not _local_name(request.host, config.hosts):
+            # With no password, all that keeps a web site out is that it cannot reach us under
+            # its own name. It can if it points that name at our address (DNS rebinding).
+            raise ApiError(
+                403, "host_not_allowed", "Open StreamCap by IP address, or set STREAMCAP_PASSWORD or STREAMCAP_HOSTS."
+            )
         if request.method not in ("GET", "HEAD"):
             # A page on another site must not be able to drive this one from the user's browser.
             origin = request.headers.get("Origin")
@@ -128,11 +140,26 @@ def _guard(password: str) -> Callable[[web.Request, Handler], Awaitable[web.Stre
             if origin and urlsplit(origin).netloc not in hosts:
                 raise ApiError(403, "cross_origin")
         protected = request.path.startswith(("/api/", "/media/")) and request.path != "/api/login"
-        if token and protected and not hmac.compare_digest(request.cookies.get(SESSION_COOKIE, ""), token):
+        if token and protected and not hmac.compare_digest(request.cookies.get(SESSION_COOKIE, "").encode(), token):
             raise ApiError(401, "login_required")
         return await handler(request)
 
     return guard
+
+
+def _local_name(host: str, extra: frozenset[str]) -> bool:
+    """Whether ``host`` (a Host header) is an address, or a name only this network gives out."""
+    try:
+        name = (urlsplit(f"//{host}").hostname or "").rstrip(".")
+    except ValueError:
+        return False
+    if not name:
+        return False
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return "." not in name or name.endswith(LOCAL_SUFFIXES) or name in extra
 
 
 def _session_token(password: str) -> str:
@@ -176,11 +203,16 @@ async def _health(request: web.Request) -> web.StreamResponse:
 
 
 async def _login(request: web.Request) -> web.StreamResponse:
-    password = request.app[SERVICES].config.password
+    services = request.app[SERVICES]
+    password = services.config.password
     attempt = (await _body(request)).get("password")
-    if password and not (isinstance(attempt, str) and hmac.compare_digest(attempt.encode(), password.encode())):
-        await asyncio.sleep(1)  # slow guessing down
-        raise ApiError(401, "wrong_password")
+    if password:
+        # One guess per cooldown, however many connections the guesser opens.
+        if time.monotonic() < services.login_retry_at:
+            raise ApiError(429, "too_many_attempts")
+        if not (isinstance(attempt, str) and hmac.compare_digest(attempt.encode(), password.encode())):
+            services.login_retry_at = time.monotonic() + LOGIN_COOLDOWN
+            raise ApiError(401, "wrong_password")
     response = web.json_response({"ok": True})
     if password:
         response.set_cookie(

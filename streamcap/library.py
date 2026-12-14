@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import os
+import re
+import time
 from pathlib import Path
 
 from .recorder import PARTIAL
 
 MEDIA = (".mp4", ".ts", ".mkv", ".flv", ".mov", ".m4a", ".mp3")
+# <handle>_<local time>[_<n>].<ext>, as the recorder and the postprocessor name files.
+_STAMP = re.compile(r"_(\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d)(?:_[1-9]\d?)?\.[a-z0-9.]+$")
 
 
 class Library:
@@ -31,6 +35,7 @@ class Library:
                         "path": path.relative_to(self._root).as_posix(),
                         "size": info.st_size,
                         "modified": int(info.st_mtime),
+                        "started": _started(name),
                         "busy": name.endswith(PARTIAL),  # still being written or converted
                     }
                 )
@@ -53,3 +58,14 @@ class Library:
         if path.name.endswith(PARTIAL):
             raise LookupError(relative)  # the recorder owns it
         path.unlink()
+
+
+def _started(name: str) -> int | None:
+    """When the recording in a file of ours began, going by its name. The name is in local time."""
+    match = _STAMP.search(name.lower())
+    if not match:
+        return None
+    try:
+        return int(time.mktime(time.strptime(match[1], "%Y-%m-%d_%H-%M-%S")))
+    except (ValueError, OverflowError):
+        return None

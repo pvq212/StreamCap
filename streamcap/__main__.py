@@ -73,7 +73,8 @@ async def serve(config: Config) -> None:
     await postprocessor.start()
     accounts.start()
     monitor.start()
-    runner = web.AppRunner(app, access_log=None)
+    # Open connections (a video being watched, the event stream) get a moment, not the default minute.
+    runner = web.AppRunner(app, access_log=None, shutdown_timeout=5)
     await runner.setup()
     try:
         await web.TCPSite(runner, config.host, config.port).start()

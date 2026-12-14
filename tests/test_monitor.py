@@ -8,10 +8,52 @@ from streamcap.accounts import Accounts
 from streamcap.errors import AuthInvalid, Blocked, NotFound, Unavailable
 from streamcap.events import Events
 from streamcap.models import Channel, Login, Settings
-from streamcap.monitor import Monitor, Rejected
+from streamcap.monitor import Monitor, Pace, Rejected
 from streamcap.store import Store
 
 from .helpers import FakeNotifier, FakeRecorder, FakeSource, Workspace, live, offline, until
+
+
+class PaceTest(unittest.IsolatedAsyncioTestCase):
+    async def waited(self, pace: Pace) -> tuple[float, float]:
+        started = time.monotonic()
+        asked_at = await pace.wait()
+        return time.monotonic() - started, asked_at
+
+    async def test_calls_are_spaced(self):
+        pace = Pace(gap=0.1)
+        waits = [(await self.waited(pace))[0] for _ in range(3)]
+        self.assertLess(waits[0], 0.05)
+        self.assertAlmostEqual(waits[1], 0.1, delta=0.05)
+        self.assertAlmostEqual(waits[2], 0.1, delta=0.05)
+
+    async def test_a_burst_of_refusals_is_one_refusal(self):
+        pace = Pace(gap=0, pause=0.2, longest=5)
+        asked = [await pace.wait() for _ in range(5)]  # five channels asked before the first answer came
+        for moment in asked:
+            pace.refused(moment)
+        self.assertAlmostEqual((await self.waited(pace))[0], 0.2, delta=0.1)  # not 0.2 * 2**4
+
+    async def test_the_pause_grows_while_refused_and_starts_over_once_answered(self):
+        pace = Pace(gap=0, pause=0.1, longest=0.3)
+        waits = []
+        for _ in range(5):
+            waited, asked_at = await self.waited(pace)
+            waits.append(waited)
+            pace.refused(asked_at)
+        for waited, expected in zip(waits, (0, 0.1, 0.2, 0.3, 0.3), strict=True):
+            self.assertAlmostEqual(waited, expected, delta=0.06)
+        pace.answered((await self.waited(pace))[1])
+        pace.refused(await pace.wait())
+        self.assertAlmostEqual((await self.waited(pace))[0], 0.1, delta=0.06)
+
+    async def test_whoever_is_queueing_waits_out_a_new_pause_without_asking(self):
+        pace = Pace(gap=0.1, pause=0.4)
+        first = await pace.wait()
+        queued = asyncio.create_task(self.waited(pace))  # would get its turn 0.1 s from now
+        await asyncio.sleep(0.02)
+        pace.refused(first)
+        self.assertAlmostEqual((await queued)[0], 0.42, delta=0.1)
 
 
 class MonitorCase(Workspace):
@@ -132,7 +174,20 @@ class WatchingTest(MonitorCase):
         await until(lambda: self.phase(channel["id"]) == ("offline", ""))
         self.source.default = Blocked("HTTP 429")
         await self.next_round(channel["id"], ("error", "blocked"))
-        self.assertGreater(self.monitor._pace._next - time.monotonic(), 60)
+        self.assertGreater(self.monitor._pace._paused_until - time.monotonic(), 50)
+
+    async def test_a_config_folder_that_cannot_be_written_does_not_stop_recording(self):
+        channel = await self.monitor.add("streamer")
+        await until(lambda: self.phase(channel["id"]) == ("offline", ""))
+
+        def full(*_):
+            raise OSError(28, "No space left on device")
+
+        self.store.save = full
+        self.source.default = live("fake://x")
+        self.monitor.check_now(channel["id"])
+        await until(lambda: self.recorder.active == 1)
+        self.assertEqual(self.phase(channel["id"])[0], "recording")
 
     async def test_outage_is_shown_and_recovered_from(self):
         channel = await self.monitor.add("streamer")

@@ -18,6 +18,7 @@ class Config:
     ffmpeg: str = "ffmpeg"
     ffprobe: str = "ffprobe"
     password: str = ""  # empty = the web UI is open to whoever can reach it
+    hosts: frozenset[str] = frozenset()  # extra names the web UI may be opened under without a password
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> Config:
@@ -33,4 +34,7 @@ class Config:
             ffmpeg=env.get("STREAMCAP_FFMPEG") or cls.ffmpeg,
             ffprobe=env.get("STREAMCAP_FFPROBE") or cls.ffprobe,
             password=env.get("STREAMCAP_PASSWORD") or "",
+            hosts=frozenset(
+                name.strip().lower() for name in (env.get("STREAMCAP_HOSTS") or "").split(",") if name.strip()
+            ),
         )
