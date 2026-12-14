@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>StreamCap</title>
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/app.css">
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <header class="bar">
+    <a class="brand" href="#/channels"><span class="brand-dot" aria-hidden="true"></span>StreamCap</a>
+    <nav class="tabs" aria-label="主選單">
+      <a href="#/channels" data-tab="channels">頻道</a>
+      <a href="#/recordings" data-tab="recordings">錄影檔</a>
+      <a href="#/settings" data-tab="settings">設定</a>
+    </nav>
+    <div class="meta">
+      <span id="converting" hidden></span>
+      <span id="disk"></span>
+      <span id="link" class="link" title="與伺服器的連線"></span>
+    </div>
+  </header>
+
+  <div id="banners" class="banners" aria-live="polite"></div>
+
+  <main>
+    <section id="view-channels" class="view">
+      <form id="add" class="add">
+        <input id="add-input" autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="done"
+               placeholder="輸入 TikTok ID、@ID 或直播網址（可一次貼多個）" aria-label="要新增的頻道">
+        <button class="primary" id="add-button">加入</button>
+      </form>
+      <ul id="add-result" class="results" role="status"></ul>
+      <p id="summary" class="summary"></p>
+      <ul id="channels" class="channels"></ul>
+      <p id="channels-empty" class="empty" hidden>還沒有頻道。在上面輸入 TikTok 的 ID，之後只要開播就會自動錄下來。</p>
+    </section>
+
+    <section id="view-recordings" class="view" hidden>
+      <div class="toolbar">
+        <p id="recordings-total" class="summary"></p>
+        <button id="recordings-refresh">重新整理</button>
+      </div>
+      <div id="recordings"></div>
+      <p id="recordings-empty" class="empty" hidden>還沒有錄影檔。</p>
+    </section>
+
+    <section id="view-settings" class="view" hidden>
+      <form id="settings" class="panel">
+        <h2>錄影</h2>
+        <label class="field"><span>檢查間隔（秒）</span>
+          <input name="check_interval" type="number" min="20" max="3600" step="1" required>
+          <small>每個頻道隔多久看一次有沒有開播。預設 60 秒，最短 20 秒。</small></label>
+        <label class="field"><span>畫質上限</span>
+          <select name="max_resolution">
+            <option value="0">不限（直播提供的最高畫質）</option>
+            <option value="1080">1080p</option>
+            <option value="720">720p</option>
+            <option value="540">540p</option>
+            <option value="480">480p</option>
+            <option value="360">360p</option>
+          </select></label>
+        <label class="field"><span>影像編碼</span>
+          <select name="codec">
+            <option value="h264">H.264（哪裡都能播）</option>
+            <option value="h265">H.265（同畫質檔案較小，舊裝置可能不能播）</option>
+          </select>
+          <small>選到的編碼這場直播沒有提供時，會自動改用另一種。</small></label>
+        <label class="field"><span>每個檔案的長度（分鐘）</span>
+          <input name="segment_minutes" type="number" min="0" max="720" step="1" required>
+          <small>0 = 不切檔。斷線重連時一定會換新檔。</small></label>
+        <label class="field"><span>檔案格式</span>
+          <select name="output_format">
+            <option value="mp4">MP4（錄完一段就自動轉好）</option>
+            <option value="ts">TS（不轉檔）</option>
+          </select></label>
+        <label class="check"><input name="keep_ts" type="checkbox"><span>轉成 MP4 後仍保留 TS 原始檔（會佔兩倍空間）</span></label>
+        <label class="field"><span>磁碟保留空間（GB）</span>
+          <input name="min_free_gb" type="number" min="0" max="10000" step="0.5" required>
+          <small>剩餘空間低於這個數字就停止錄影，避免把磁碟寫滿。</small></label>
+
+        <h2>網路</h2>
+        <label class="field"><span>HTTP Proxy</span>
+          <input name="proxy" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="http://主機:埠（留空 = 直接連線）"></label>
+
+        <h2>通知</h2>
+        <label class="check"><input name="notify_start" type="checkbox"><span>開播、開始錄影時</span></label>
+        <label class="check"><input name="notify_end" type="checkbox"><span>錄影結束時</span></label>
+        <label class="check"><input name="notify_issues" type="checkbox"><span>有狀況時（直播無法錄、帳號不見、磁碟不足、登入快到期）</span></label>
+        <label class="field"><span>Telegram Bot Token</span>
+          <input name="telegram_token" type="password" autocomplete="off" spellcheck="false"></label>
+        <label class="field"><span>Telegram Chat ID</span>
+          <input name="telegram_chat_id" type="text" autocomplete="off" spellcheck="false"></label>
+        <label class="field"><span>ntfy 主題網址</span>
+          <input name="ntfy_url" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://ntfy.sh/你的主題"></label>
+
+        <div class="buttons">
+          <button class="primary" id="settings-save">儲存設定</button>
+          <button type="button" id="notify-test">傳送測試通知</button>
+          <span id="settings-result" class="note" role="status"></span>
+        </div>
+      </form>
+
+      <form id="login" class="panel">
+        <h2>登入 TikTok <span class="optional">選用</span></h2>
+        <p id="login-status" class="note"></p>
+        <label class="field"><span>貼上 cookie</span>
+          <textarea name="credential" rows="4" autocomplete="off" spellcheck="false"
+                    placeholder="整串 cookie、只有 sessionid 的值、Cookie-Editor 匯出的 JSON、cookies.txt 都可以"></textarea></label>
+        <div class="buttons">
+          <button class="primary" id="login-save">登入</button>
+          <button type="button" id="login-remove" hidden>登出</button>
+          <span id="login-result" class="note" role="status"></span>
+        </div>
+        <details class="help">
+          <summary>怎麼拿到 cookie？一定要登入嗎？</summary>
+          <p>不用登入就能錄絕大多數直播。只有 TikTok 要求登入才看得到的直播（例如有年齡限制的）才需要。</p>
+          <ol>
+            <li>用電腦瀏覽器登入 tiktok.com。</li>
+            <li>用 Cookie-Editor 這類擴充功能匯出 tiktok.com 的 cookie；或在開發者工具裡複製 <code>sessionid</code> 的值。</li>
+            <li>貼到上面按「登入」。這裡會馬上向 TikTok 確認能不能用，並記下到期日，快到期時提醒你。</li>
+          </ol>
+          <p>cookie 只存在這台機器的設定檔裡，只會送給 TikTok，而且只在需要登入的直播才會用到。</p>
+        </details>
+      </form>
+
+      <p class="about">StreamCap <span id="version"></span></p>
+    </section>
+  </main>
+
+  <form id="gate" class="gate" hidden>
+    <h2>StreamCap</h2>
+    <label class="field"><span>密碼</span><input name="password" type="password" autocomplete="current-password" required></label>
+    <button class="primary">進入</button>
+    <p id="gate-result" class="note" role="status"></p>
+  </form>
+
+  <dialog id="player" class="player">
+    <header><span id="player-name"></span><button id="player-close" type="button">關閉</button></header>
+    <video id="player-video" controls playsinline preload="metadata"></video>
+    <p id="player-error" class="note" hidden>這個瀏覽器播不了這個檔案（可能是 H.265），請下載後用播放器開啟。</p>
+  </dialog>
+
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+</body>
+</html>

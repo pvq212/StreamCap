@@ -1,36 +1,20 @@
 services:
   streamcap:
-    image: doggyyu/steamcap:last
-    tty: true
+    image: streamcap:2
+    build: .
+    restart: unless-stopped
+    init: true
+    # Recordings are closed cleanly on stop; give that a moment.
+    stop_grace_period: 40s
     ports:
-      - ${PORT:-6006}:${PORT:-6006}
+      - "6006:6006"
     environment:
-      - PORT=${PORT:-6006}
-      - TZ=${TZ:-Asia/Taipei}
+      # File names and logs use this time zone. Written out on purpose: a
+      # ${TZ:-...} here would pick up the host's TZ, which is often UTC.
+      TZ: Asia/Taipei
+      # Uncomment to ask for a password before the page can be used.
+      # STREAMCAP_PASSWORD: change-me
     volumes:
-      - ./logs:/app/logs
       - ./config:/app/config
       - ./downloads:/app/downloads
-      - ./.env:/app/.env
-    healthcheck:
-      test:
-        - CMD
-        - sh
-        - -c
-        - curl -f http://localhost:${PORT:-6006}/about
-      interval: 30s
-      timeout: 10s
-      retries: 3
-  video_api:
-    image: doggyyu/steamcap:last
-    command: python -m app.api.video_stream_service
-    ports:
-      - ${VIDEO_API_PORT:-6007}:${VIDEO_API_PORT:-6007}
-    environment:
-      - TZ=${TZ:-Asia/Taipei}
-      - CUSTOM_VIDEO_ROOT_DIR=${CUSTOM_VIDEO_ROOT_DIR:-./downloads}
-    volumes:
-      - ./downloads:/app/downloads
-      - ./.env:/app/.env
-    depends_on:
-      - streamcap
+      - ./logs:/app/logs

@@ -1,42 +1,29 @@
-FROM python:3.12-slim AS builder
-
-WORKDIR /app
-
-# Install system dependencies for build
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
-    && apt-get clean \
-    && rm -rf /var/lib/apt/lists/*
-
-# Install Python dependencies
-COPY requirements-web.txt .
-RUN pip install --no-cache-dir -r requirements-web.txt
-
-COPY . .
-RUN mkdir -p /app/logs /app/downloads
-
-# Final stage: production image
 FROM python:3.12-slim
 
-WORKDIR /app
+# TZ decides the timestamps in file names and logs. Override it in compose.
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    TZ=Asia/Taipei \
+    STREAMCAP_CONFIG_DIR=/app/config \
+    STREAMCAP_DOWNLOAD_DIR=/app/downloads \
+    STREAMCAP_LOG_DIR=/app/logs
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg \
-    tzdata \
-    curl \
-    gnupg \
-    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
-    && apt-get install -y --no-install-recommends nodejs \
-    && apt-get clean \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg tzdata \
     && rm -rf /var/lib/apt/lists/*
 
-# Set timezone
-ENV TZ=Asia/Shanghai
-RUN ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo "$TZ" > /etc/timezone
+WORKDIR /src
+COPY pyproject.toml README.md ./
+COPY streamcap ./streamcap
+RUN pip install --no-cache-dir . && rm -rf /src
 
-# Copy Python dependencies and project files from the builder stage
-COPY --from=builder /usr/local/lib/python3.12/site-packages /usr/local/lib/python3.12/site-packages
-COPY --from=builder /usr/local/bin /usr/local/bin
-COPY --from=builder /app/ ./
+WORKDIR /app
 
-CMD ["sh", "-c", "python main.py --web --host 0.0.0.0"]
+EXPOSE 6006
+VOLUME ["/app/config", "/app/downloads", "/app/logs"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD python -c "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ.get('PORT', '6006') + '/healthz', timeout=4)"
+
+# SIGTERM makes StreamCap stop every recording cleanly before it exits.
+STOPSIGNAL SIGTERM
+CMD ["python", "-m", "streamcap"]
