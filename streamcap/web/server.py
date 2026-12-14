@@ -392,6 +392,7 @@ async def _delete_recordings(request: web.Request) -> web.StreamResponse:
     for path in paths:
         try:
             await asyncio.to_thread(services.library.delete, path)
+            log.info("deleted on request from the web UI: %s", path)
         except (LookupError, OSError):
             failed.append(path)
     services.events.publish("library")
